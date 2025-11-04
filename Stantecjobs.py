@@ -5,14 +5,14 @@ import datetime
 import pandas as pd
 import os
 import glob
-import time # To simulate scraping progress
+import time 
+from urllib.parse import quote_plus # Used for safely encoding URL query parameters
 
 # --- Configuration ---
 BASE_URL = "https://prod-search-api.jobsyn.org/api/v1/solr/search"
 API_HOST = "prod-search-api.jobsyn.org"
 
 # NOTE: For deployment, it's best practice to use Streamlit secrets
-# However, using hardcoded values for a simple demo is okay.
 CORRECT_ORIGIN = "https://stantec.jobs"
 CORRECT_REFERER = "https://stantec.jobs/"
 
@@ -47,11 +47,24 @@ def save_data_to_json(data, filename):
     return filepath
 
 
-def scrape_stantec_data(page_number, status_placeholder):
-    """Sends a GET request and saves the response."""
-    params = {"page": page_number, "num_items": 50}
+def scrape_stantec_data(page_number, job_query, status_placeholder):
+    """
+    Sends a GET request and saves the response. 
+    Now includes 'q' parameter for search.
+    """
     
-    status_placeholder.info(f"Scraping Page {page_number}...")
+    # 1. Build the search query string
+    # For a general search, we use the 'q' parameter in Solr. 
+    # The API combines the job title and location.
+    
+    params = {
+        "page": page_number,
+        "num_items": 50,
+        # Add the combined job title/location query
+        "q": job_query 
+    }
+    
+    status_placeholder.info(f"Scraping Page {page_number} with query: '{job_query}'...")
     
     try:
         response = requests.get(BASE_URL, headers=HEADERS, params=params, timeout=20)
@@ -91,8 +104,8 @@ def combine_json_to_csv(file_pattern, output_csv_filename, status_placeholder):
             with open(filename, 'r', encoding='utf-8') as f:
                 data = json.load(f)
                 
-                # Robustly check most likely keys
                 job_records = []
+                # Robustly check most likely keys
                 if 'docs' in data:
                     job_records = data['docs']
                 elif 'jobs' in data:
@@ -116,7 +129,7 @@ def combine_json_to_csv(file_pattern, output_csv_filename, status_placeholder):
         status_placeholder.success(f"✅ Combined **{len(all_jobs_data)}** records into **{output_csv_filename}**.")
         return df
     else:
-        status_placeholder.error("⚠️ No job records were successfully extracted.")
+        status_placeholder.error("⚠️ No job records were successfully extracted (perhaps your search query yielded no results).")
         return None
 
 # --- Streamlit App ---
@@ -128,19 +141,38 @@ st.set_page_config(
 )
 
 st.title("👷 Stantec Job Board Scraper")
-st.markdown("Use this tool to scrape recent job listings from the Stantec careers portal and download a combined CSV file.")
+st.markdown("Enter your search terms below and select the number of pages to scrape.")
+
+# --- SIDEBAR (New Input Section) ---
+st.sidebar.header("🔍 Search Filters")
+location_search = st.sidebar.text_input("Location (City, State/Province, or Country):", value="", help="e.g., 'New York', 'TX', or 'Canada'")
+title_search = st.sidebar.text_input("Job Title Keyword(s):", value="", help="e.g., 'Engineer', 'Planner', 'Intern'")
+
+# Combine the inputs for the API 'q' parameter
+# Solr typically handles spaces and combines keywords well
+job_query = f"{title_search} {location_search}".strip()
 
 # Input for number of pages
 pages_to_scrape = st.number_input(
-    "Number of Pages to Scrape (50 Jobs per Page):", 
+    "Number of Pages to Scrape (Max 50 Jobs per Page):", 
     min_value=1, 
     max_value=10, 
     value=2, 
     step=1
 )
+# -----------------------------------
 
 # Execution Button
 if st.button("🚀 Start Scraping and Combine Data", type="primary"):
+    
+    # Check if a query was entered. If not, set a default to get all jobs.
+    if not job_query:
+        # Use a wildcard query to get all jobs if no filters are applied
+        final_query = "*"
+        st.info("No search filters provided. Scraping all jobs.")
+    else:
+        final_query = job_query
+        st.info(f"Scraping with filters: **{final_query}**")
     
     # 1. Initialize placeholders and progress bar
     progress_bar = st.progress(0, text="Starting...")
@@ -153,7 +185,8 @@ if st.button("🚀 Start Scraping and Combine Data", type="primary"):
     # 2. Scraping Phase
     all_scraped_data = {}
     for page in range(1, pages_to_scrape + 1):
-        scraped_data = scrape_stantec_data(page, status_placeholder)
+        # PASS THE FINAL QUERY TO THE SCRAPING FUNCTION
+        scraped_data = scrape_stantec_data(page, final_query, status_placeholder)
         
         if scraped_data:
             all_scraped_data[f"page_{page}"] = scraped_data
@@ -161,14 +194,13 @@ if st.button("🚀 Start Scraping and Combine Data", type="primary"):
         # Update progress bar
         progress = page / pages_to_scrape
         progress_bar.progress(int(progress * 90), text=f"Scraping {page}/{pages_to_scrape} pages...")
-        time.sleep(0.1) # UI update delay
+        time.sleep(0.1) 
 
     progress_bar.progress(90, text="Scraping complete. Combining data...")
     
     # 3. Combination Phase
-    CSV_FILENAME = "stantec_jobs_combined.csv"
+    CSV_FILENAME = f"stantec_jobs_search_{datetime.date.today()}.csv"
     
-    # The file pattern needs to match how files were saved in the temp directory
     df_combined = combine_json_to_csv("stantec_jobs_page_*.json", CSV_FILENAME, status_placeholder)
 
     progress_bar.progress(100, text="Process Complete!")
@@ -177,18 +209,18 @@ if st.button("🚀 Start Scraping and Combine Data", type="primary"):
     if df_combined is not None and not df_combined.empty:
         csv_data = df_combined.to_csv(index=False).encode('utf-8')
         st.download_button(
-            label="⬇️ Download Combined CSV",
+            label="⬇️ Download Filtered CSV",
             data=csv_data,
             file_name=CSV_FILENAME,
             mime="text/csv",
             key='download-csv'
         )
-        st.subheader("Data Preview:")
+        st.subheader("Data Preview (First 10 Rows):")
         st.dataframe(df_combined.head(10))
     else:
-        st.error("Could not generate a combined CSV file.")
+        st.warning("No data was found for your search query. Try broader terms or check the number of pages.")
         
-    status_placeholder.empty() # Clear final status
+    status_placeholder.empty() 
 
 st.markdown("---")
-st.info("The temporary JSON files are stored locally and are cleaned up on subsequent runs.")
+st.info("The scraping API uses a general search term that includes both location and job title keywords.")
